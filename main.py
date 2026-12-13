@@ -5,10 +5,64 @@ Không cần Flask: dùng http.server có sẵn của Python.
 import os, re, sys, json, threading, zipfile
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from urllib.parse import urlparse, parse_qs
+import traceback
+
+
+class _SafeStream:
+    """Luong xuat chu an toan cho Android (tranh loi 'str has no attribute write')."""
+    encoding = "utf-8"
+    errors = "replace"
+
+    def write(self, s):
+        return len(s) if isinstance(s, str) else 0
+
+    def flush(self):
+        pass
+
+    def isatty(self):
+        return False
+
+
+for _n in ("stdout", "stderr", "__stdout__", "__stderr__"):
+    _s = getattr(sys, _n, None)
+    if _s is None or not callable(getattr(_s, "write", None)) or not callable(getattr(_s, "isatty", None)):
+        try:
+            setattr(sys, _n, _SafeStream())
+        except Exception:
+            pass
+
+
+class _QuietLogger:
+    """Logger rieng cho yt-dlp: khong ghi ra stdout/stderr, chi nho dong loi cuoi."""
+    last = ""
+
+    def debug(self, msg):
+        pass
+
+    def info(self, msg):
+        pass
+
+    def warning(self, msg):
+        pass
+
+    def error(self, msg):
+        _QuietLogger.last = str(msg)[:200]
+
+
+def err_text(e):
+    """Thong bao loi kem vi tri file:dong de de tim loi."""
+    try:
+        tb = traceback.extract_tb(e.__traceback__)
+        where = " < ".join("%s:%s" % (os.path.basename(f.filename), f.lineno) for f in tb[-3:])
+    except Exception:
+        where = "?"
+    return ("%s [%s]" % (e, where))[:300]
+
 
 ANDROID = "ANDROID_ARGUMENT" in os.environ
 HERE = os.path.dirname(os.path.abspath(__file__))
 BG_PATH = os.path.join(HERE, "bg.mp4")
+LOGO_PATH = os.path.join(HERE, "icon.png")
 
 try:
     import certifi
@@ -51,7 +105,8 @@ def clean(u):
 
 def list_videos(user):
     import yt_dlp
-    opts = {"extract_flat": True, "quiet": True, "skip_download": True, "cachedir": False}
+    opts = {"extract_flat": True, "quiet": True, "skip_download": True, "cachedir": False,
+            "logger": _QuietLogger(), "noprogress": True, "no_warnings": True, "no_color": True}
     with yt_dlp.YoutubeDL(opts) as ydl:
         info = ydl.extract_info(f"https://www.tiktok.com/@{user}", download=False)
     return [e for e in (info.get("entries") or []) if e]
@@ -88,6 +143,10 @@ def run_download(user):
             "progress_hooks": [hook],
             "download_archive": os.path.join(folder, "_archive.txt"),
             "cachedir": False,
+            "logger": _QuietLogger(),
+            "noprogress": True,
+            "no_warnings": True,
+            "no_color": True,
         }
         with yt_dlp.YoutubeDL(opts) as ydl:
             ydl.download([f"https://www.tiktok.com/@{user}"])
@@ -96,7 +155,7 @@ def run_download(user):
         job["status"] = "done"
     except Exception as e:
         job["status"] = "error"
-        job["error"] = str(e)[:300]
+        job["error"] = err_text(e)
 
 
 def make_zip(user):
@@ -142,12 +201,15 @@ button:disabled{opacity:.35}
 .bar i::before{content:"";position:absolute;inset:0;border-radius:6px;background:linear-gradient(90deg,transparent,rgba(255,255,255,.95),transparent);background-size:40% 100%;background-repeat:no-repeat;animation:run 1.4s linear infinite}
 .bar i::after{content:"";position:absolute;right:-4px;top:50%;width:10px;height:10px;margin-top:-5px;border-radius:50%;background:#fff;box-shadow:0 0 10px 3px var(--ice),0 0 26px 7px rgba(159,232,255,.5)}
 @keyframes run{from{background-position:-60% 0}to{background-position:160% 0}}
+.brand{display:flex;align-items:center;gap:12px;margin:0 0 14px}
+.brand img{width:58px;height:58px;border-radius:15px;box-shadow:0 0 18px rgba(159,232,255,.4);flex:none}
+.brand h2{margin:0}
 @media (prefers-reduced-motion:reduce){h2,.bar i::before{animation:none}}
 </style>
 <video id=bgv autoplay muted loop playsinline src="/bg.mp4"></video>
 <canvas id=fx></canvas>
 <main>
-<h2>TikTok Downloader</h2>
+<div class=brand><img src="/logo.png" alt=""><h2>TikTok Downloader</h2></div>
 <input id=u placeholder="ID hoặc link kênh (vd: @abc)">
 <button onclick=check()>Kiểm tra kênh</button>
 <div class=card id=info style="display:none">
@@ -310,6 +372,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(200, PAGE_BYTES, "text/html; charset=utf-8")
             elif u.path == "/bg.mp4":
                 self._file(BG_PATH, "video/mp4")
+            elif u.path == "/logo.png":
+                self._file(LOGO_PATH, "image/png")
             elif u.path == "/api/check":
                 if not user:
                     return self._json({"error": "Chưa nhập ID"}, 400)
@@ -317,7 +381,7 @@ class Handler(BaseHTTPRequestHandler):
                     vids = list_videos(user)
                     self._json({"user": user, "count": len(vids)})
                 except Exception as e:
-                    self._json({"error": str(e)[:300]}, 500)
+                    self._json({"error": err_text(e)}, 500)
             elif u.path == "/api/progress":
                 self._json(JOBS.get(user, {"status": "idle", "done": 0, "total": 0}))
             elif u.path == "/api/zip":
@@ -331,7 +395,7 @@ class Handler(BaseHTTPRequestHandler):
             pass
         except Exception as e:
             try:
-                self._json({"error": str(e)[:300]}, 500)
+                self._json({"error": err_text(e)}, 500)
             except Exception:
                 pass
 
@@ -353,7 +417,7 @@ class Handler(BaseHTTPRequestHandler):
             pass
         except Exception as e:
             try:
-                self._json({"error": str(e)[:300]}, 500)
+                self._json({"error": err_text(e)}, 500)
             except Exception:
                 pass
 
