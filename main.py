@@ -101,10 +101,13 @@ os.environ.setdefault("HOME", BASE)
 JOBS = {}
 VID_EXT = (".mp4", ".webm", ".mov")
 IMG_EXT = (".jpg", ".jpeg", ".png", ".webp", ".heic")
-AUD_EXT = (".mp3", ".m4a", ".aac")
 WEB = os.environ.get("TT_WEB_BASE", "https://www.tiktok.com")
-UA = ("Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) "
-      "Chrome/124.0.0.0 Mobile Safari/537.36")
+UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) "
+      "Chrome/131.0.0.0 Safari/537.36")
+PAUSE = 0 if os.environ.get("TT_FAST") else 1.5        # nghi giua cac bai de TikTok do chan
+RETRY_WAIT = 0 if os.environ.get("TT_FAST") else 3     # cho truoc khi thu lai
+STATUS_TEXT = {10101: "lỗi phía TikTok", 10204: "bài không tồn tại", 10216: "bài đã bị gỡ",
+               10222: "bài riêng tư", 10223: "bài giới hạn độ tuổi", 10225: "bài bị chặn ở khu vực này"}
 
 
 def clean(u):
@@ -136,31 +139,64 @@ def _opener():
         urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()),
         urllib.request.HTTPSHandler(context=ctx),
     )
-    op.addheaders = [("User-Agent", UA), ("Accept-Language", "en-US,en;q=0.9"),
-                     ("Referer", "https://www.tiktok.com/")]
+    op.addheaders = [
+        ("User-Agent", UA),
+        ("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8"),
+        ("Accept-Language", "en-US,en;q=0.9"),
+        ("Referer", "https://www.tiktok.com/"),
+        ("Upgrade-Insecure-Requests", "1"),
+        ("Sec-Fetch-Dest", "document"),
+        ("Sec-Fetch-Mode", "navigate"),
+        ("Sec-Fetch-Site", "same-origin"),
+    ]
     return op
+
+
+def _warm(op):
+    """Ghe trang chu 1 lan de lay cookie giong trinh duyet that."""
+    if getattr(op, "_warmed", False):
+        return
+    op._warmed = True
+    try:
+        op.open(WEB + "/", timeout=20).read()
+    except Exception:
+        pass
 
 
 def get_item(op, user, vid):
     """Doc du lieu bai dang (itemStruct) tu trang TikTok. Ly do that bai nam trong _LAST['web']."""
     _LAST["web"] = ""
-    for kind in ("photo", "video"):
-        try:
-            html = op.open(f"{WEB}/@{user}/{kind}/{vid}", timeout=25).read().decode("utf-8", "replace")
-        except Exception as e:
-            _LAST["web"] = ("mở trang lỗi: %s" % e)[:120]
-            continue
-        m = re.search(r'<script id="__UNIVERSAL_DATA_FOR_REHYDRATION__"[^>]*>(.*?)</script>', html, re.S)
-        if not m:
-            _LAST["web"] = "trang không có dữ liệu bài (TikTok chặn hoặc đòi xác minh)"
-            continue
-        try:
-            item = json.loads(m.group(1))["__DEFAULT_SCOPE__"]["webapp.video-detail"]["itemInfo"]["itemStruct"]
-        except Exception:
-            _LAST["web"] = "trang không có bài này (bị xoá, ẩn hoặc TikTok chặn)"
-            continue
-        if item:
-            return item
+    _warm(op)
+    for attempt in (1, 2):
+        for kind in ("photo", "video"):
+            try:
+                html = op.open(f"{WEB}/@{user}/{kind}/{vid}", timeout=25).read().decode("utf-8", "replace")
+            except Exception as e:
+                code = getattr(e, "code", None)
+                _LAST["web"] = ("TikTok trả lỗi HTTP %s" % code) if code else ("mở trang lỗi: %s" % e)[:120]
+                continue
+            m = re.search(r'<script id="__UNIVERSAL_DATA_FOR_REHYDRATION__"[^>]*>(.*?)</script>', html, re.S)
+            if not m:
+                _LAST["web"] = "trang không có dữ liệu (TikTok đòi xác minh hoặc chặn)"
+                continue
+            try:
+                scope = json.loads(m.group(1)).get("__DEFAULT_SCOPE__") or {}
+            except Exception:
+                _LAST["web"] = "dữ liệu trang bị hỏng"
+                continue
+            det = scope.get("webapp.video-detail")
+            item = None
+            if isinstance(det, dict):
+                item = (det.get("itemInfo") or {}).get("itemStruct")
+            if item:
+                return item
+            if isinstance(det, dict) and det.get("statusCode") is not None:
+                sc = det.get("statusCode")
+                _LAST["web"] = "TikTok trả mã %s (%s)" % (sc, STATUS_TEXT.get(sc, det.get("statusMsg") or "không rõ"))
+            else:
+                _LAST["web"] = "trang không có phần bài đăng (có: %s)" % ",".join(list(scope.keys())[:4])
+        if attempt == 1:
+            time.sleep(RETRY_WAIT)
     return None
 
 
@@ -171,40 +207,6 @@ def photo_urls(op, user, vid):
         return [i["imageURL"]["urlList"][0] for i in item["imagePost"]["images"]]
     except Exception:
         return []
-
-
-def save_music(op, user, vid, folder):
-    """Tai nhac nen cua bai dang. Tra ve (duong_dan, ten_bai, tac_gia) hoac None."""
-    item = get_item(op, user, vid)
-    try:
-        music = item["music"]
-        url = music.get("playUrl") or ""
-    except Exception:
-        return None
-    if not url:
-        return None
-    r = op.open(url, timeout=40)
-    data = r.read()
-    ctype = (r.headers.get("Content-Type") or "").lower()
-    m = re.search(r"\.(mp3|m4a|aac)$", urlparse(url).path, re.I)
-    if m:
-        ext = "." + m.group(1).lower()
-    elif "mp4" in ctype or "m4a" in ctype:
-        ext = ".m4a"
-    elif "aac" in ctype:
-        ext = ".aac"
-    else:
-        ext = ".mp3"
-    if not data:
-        return None
-    path = os.path.join(folder, f"{vid}_nhac{ext}")
-    with open(path, "wb") as f:
-        f.write(data)
-    return path, (music.get("title") or "").strip(), (music.get("authorName") or "").strip()
-
-
-def has_music(folder, vid):
-    return any(f.startswith(vid + "_nhac.") for f in os.listdir(folder))
 
 
 def save_photos(op, user, vid, folder):
@@ -236,11 +238,9 @@ def has_item(folder, vid):
 
 def run_download(user):
     job = JOBS[user]
-    mode = job.get("audio", "none")  # none = video + anh | only = chi nhac nen
-    chan = job.get("channel", user)  # ten kenh that (user co the la "<kenh>_nhac")
     folder = os.path.join(BASE, user)
     os.makedirs(folder, exist_ok=True)
-    job.update(done=0, cur=0, photos=0, failed=0, music=0, nomusic=0)
+    job.update(done=0, cur=0, photos=0, failed=0)
 
     def hook(d):
         if d["status"] == "downloading":
@@ -252,7 +252,7 @@ def run_download(user):
 
     try:
         import yt_dlp
-        entries = list_videos(chan)
+        entries = list_videos(user)
         job["total"] = len(entries)
         op = _opener()
         opts = {
@@ -276,50 +276,29 @@ def run_download(user):
                     job["failed"] += 1
                     continue
                 if not url.startswith("http"):
-                    url = f"{WEB}/@{chan}/video/{vid}"
-                ok = False
+                    url = f"{WEB}/@{user}/video/{vid}"
                 why = []
-                if mode != "only":
+                kind = has_item(folder, vid)
+                if not kind:
+                    # thu yt-dlp truoc, ca voi bai anh (yt-dlp moi co the ho tro)
+                    try:
+                        ydl.download([url.replace("/photo/", "/video/")])
+                    except Exception as ex:
+                        why.append("tải video: " + str(ex).replace("ERROR: ", "")[:150])
                     kind = has_item(folder, vid)
                     if not kind:
-                        if "/photo/" not in url:
-                            try:
-                                ydl.download([url])
-                            except Exception as ex:
-                                why.append("tải video: " + str(ex).replace("ERROR: ", "")[:150])
-                            kind = has_item(folder, vid)
-                        if not kind:
-                            try:
-                                if save_photos(op, chan, vid, folder):
-                                    kind = "photo"
-                                else:
-                                    why.append("ảnh: " + (_LAST["web"] or "không có ảnh"))
-                                time.sleep(0.6)
-                            except Exception as ex:
-                                why.append("ảnh: " + str(ex)[:100])
-                    if kind:
-                        ok = True
-                        if kind == "photo":
-                            job["photos"] += 1
-                if mode == "only":
-                    got = has_music(folder, vid)
-                    if not got:
                         try:
-                            got = bool(save_music(op, chan, vid, folder))
-                            if not got:
-                                why.append("nhạc: " + (_LAST["web"] or "bài không có nhạc để lấy"))
-                            time.sleep(0.6)
+                            if save_photos(op, user, vid, folder):
+                                kind = "photo"
+                            else:
+                                why.append("ảnh: " + (_LAST["web"] or "không có ảnh"))
+                            time.sleep(PAUSE)
                         except Exception as ex:
-                            got = False
-                            why.append("nhạc: " + str(ex)[:100])
-                    if got:
-                        job["music"] += 1
-                    else:
-                        job["nomusic"] += 1
-                    if mode == "only":
-                        ok = got
-                if ok:
+                            why.append("ảnh: " + str(ex)[:100])
+                if kind:
                     job["done"] += 1
+                    if kind == "photo":
+                        job["photos"] += 1
                 else:
                     job["failed"] += 1
                     if why:
@@ -393,20 +372,7 @@ def _download_photo_post(url, folder):
     return {"name": os.path.basename(zpath), "title": f"{len(paths)} ảnh"}
 
 
-def _download_music(url, folder):
-    op = _opener()
-    ids = _parse_link(op, url)
-    if not ids:
-        raise RuntimeError("Không đọc được ID bài đăng từ link này")
-    res = save_music(op, ids[0], ids[1], folder)
-    if not res:
-        raise RuntimeError("Bài này không có nhạc để tải (hoặc TikTok không cho lấy)")
-    path, title, author = res
-    name = (author + " - " + title) if author and title else (title or os.path.basename(path))
-    return {"name": os.path.basename(path), "title": name[:80]}
-
-
-def download_one(url, mode="media"):
+def download_one(url):
     """Tai 1 bai TikTok (video hoac anh) theo link, luu vao thu muc _single."""
     url = (url or "").strip()
     m = re.search(r"https?://[^\s]+", url)
@@ -416,8 +382,6 @@ def download_one(url, mode="media"):
         raise ValueError("Link không phải của TikTok")
     folder = os.path.join(BASE, "_single")
     os.makedirs(folder, exist_ok=True)
-    if mode == "audio":
-        return _download_music(url, folder)
     first_err = None
     if "/photo/" not in url:
         try:
@@ -427,9 +391,11 @@ def download_one(url, mode="media"):
     res = _download_photo_post(url, folder)
     if res:
         return res
+    parts = []
     if first_err:
-        raise first_err
-    raise RuntimeError("Không lấy được ảnh từ link này")
+        parts.append("tải video: " + str(first_err).replace("ERROR: ", "")[:150])
+    parts.append("ảnh: " + (_LAST["web"] or "không đọc được bài từ link này"))
+    raise RuntimeError(" | ".join(parts))
 
 
 def make_zip(user):
@@ -439,7 +405,7 @@ def make_zip(user):
     zpath = os.path.join(BASE, f"{user}.zip")
     with zipfile.ZipFile(zpath, "w", zipfile.ZIP_STORED) as z:
         for f in os.listdir(folder):
-            if f.endswith(VID_EXT + IMG_EXT + AUD_EXT):
+            if f.endswith(VID_EXT + IMG_EXT):
                 z.write(os.path.join(folder, f), f)
     return zpath
 
@@ -504,14 +470,6 @@ button:disabled{opacity:.35}
   <button id=ob onclick=one()>Tải bài này</button>
   <div id=os></div>
   <button id=sv style="display:none" onclick=saveOne()>Lưu về máy</button>
-</div>
-<div class=card>
-  <div class=lbl>Tải nhạc nền</div>
-  <input id=mk placeholder="Link bài TikTok hoặc ID kênh (vd: @abc)">
-  <button id=mb onclick=music()>Tải nhạc</button>
-  <div class=bar><i id=mbar></i></div>
-  <div id=ms></div>
-  <button id=mv style="display:none" onclick=saveMusic()>Lưu về máy</button>
 </div>
 </main>
 <script>
@@ -612,44 +570,6 @@ async function one(){
   }catch(e){$('os').textContent='Lỗi: '+e}
   $('ob').disabled=false;
 }
-let mTimer=null,mSave='';
-function mReset(){clearInterval(mTimer);$('mv').style.display='none';$('mbar').style.width='0';$('mbar').style.opacity=0;mSave=''}
-async function music(){
-  const v=$('mk').value.trim();
-  mReset();
-  if(!v){$('ms').textContent='Dán link bài hoặc nhập ID kênh trước nha';return}
-  $('mb').disabled=true;
-  const isPost=/\/(video|photo)\/\d+|\/\/(vm|vt)\.tiktok\.com|tiktok\.com\/t\//i.test(v);
-  try{
-    if(isPost){
-      $('ms').textContent='Đang tải nhạc, chờ chút...';
-      const r=await fetch('/api/one',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({url:v,mode:'audio'})});
-      const d=await r.json();
-      if(d.error){$('ms').textContent='Lỗi: '+d.error}
-      else{mSave='/api/file?name='+encodeURIComponent(d.name);$('ms').textContent='Xong: '+(d.title||d.name);$('mv').style.display='block'}
-    }else{
-      $('ms').textContent='Đang lấy danh sách bài của kênh...';
-      const r=await fetch('/api/download',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({user:v,total:0,music:true})});
-      const d=await r.json();
-      if(d.error){$('ms').textContent='Lỗi: '+d.error}
-      else{
-        const key=d.key;$('mbar').style.opacity=1;
-        mTimer=setInterval(async()=>{
-          const p=await (await fetch('/api/progress?user='+encodeURIComponent(key))).json();
-          const ex=(p.nomusic?' · không lấy được '+p.nomusic:'');
-          if(p.total){$('mbar').style.width=Math.max(3,(p.music+p.nomusic)/p.total*100)+'%';$('ms').textContent='Đã tải nhạc '+(p.music||0)+'/'+p.total+ex+(p.lasterr?'\nLỗi gần nhất: '+p.lasterr:'')}
-          if(p.status=='done'){clearInterval(mTimer);$('ms').textContent='Xong! '+(p.music||0)+'/'+p.total+' nhạc'+ex+(p.lasterr?'\nLỗi gần nhất: '+p.lasterr:'');
-            if(p.music){mSave='/api/zip?user='+encodeURIComponent(key);$('mv').textContent='Tải file ZIP nhạc';$('mv').style.display='block'}
-            $('mb').disabled=false}
-          else if(p.status=='error'){clearInterval(mTimer);$('ms').textContent='Lỗi: '+p.error;$('mb').disabled=false}
-        },700);
-        return;
-      }
-    }
-  }catch(e){$('ms').textContent='Lỗi: '+e}
-  $('mb').disabled=false;
-}
-function saveMusic(){if(mSave)location=mSave}
 function saveOne(){location='/api/file?name='+encodeURIComponent(oneFile)}
 </script>"""
 PAGE_BYTES = PAGE.encode("utf-8")
@@ -740,7 +660,7 @@ class Handler(BaseHTTPRequestHandler):
                 fp = os.path.join(BASE, "_single", name)
                 if not name or not os.path.isfile(fp):
                     return self._send(404, "Chưa có file".encode("utf-8"), "text/plain; charset=utf-8")
-                self._file(fp, {".zip": "application/zip", ".mp3": "audio/mpeg", ".m4a": "audio/mp4", ".aac": "audio/aac"}.get(os.path.splitext(name)[1].lower(), "video/mp4"), name=name)
+                self._file(fp, "application/zip" if name.endswith(".zip") else "video/mp4", name=name)
             elif u.path == "/api/zip":
                 zp = make_zip(user)
                 if not zp:
@@ -763,7 +683,7 @@ class Handler(BaseHTTPRequestHandler):
                 n = int(self.headers.get("Content-Length") or 0)
                 data = json.loads(self.rfile.read(n) or b"{}")
                 try:
-                    return self._json(download_one(data.get("url", ""), data.get("mode", "media")))
+                    return self._json(download_one(data.get("url", "")))
                 except ValueError as e:
                     return self._json({"error": str(e)}, 400)
             if path_ != "/api/download":
@@ -772,15 +692,12 @@ class Handler(BaseHTTPRequestHandler):
             data = json.loads(self.rfile.read(n) or b"{}")
             user = clean(data.get("user", ""))
             total = int(data.get("total", 0))
-            music = bool(data.get("music"))
             if not user:
                 return self._json({"error": "Chưa nhập ID"}, 400)
-            key = user + "_nhac" if music else user
-            if JOBS.get(key, {}).get("status") != "running":
-                JOBS[key] = {"total": total, "done": 0, "cur": 0, "status": "running", "error": "",
-                             "audio": "only" if music else "none", "channel": user}
-                threading.Thread(target=run_download, args=(key,), daemon=True).start()
-            self._json({"ok": True, "key": key})
+            if JOBS.get(user, {}).get("status") != "running":
+                JOBS[user] = {"total": total, "done": 0, "cur": 0, "status": "running", "error": ""}
+                threading.Thread(target=run_download, args=(user,), daemon=True).start()
+            self._json({"ok": True})
         except (BrokenPipeError, ConnectionResetError):
             pass
         except Exception as e:
