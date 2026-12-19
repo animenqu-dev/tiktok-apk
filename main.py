@@ -6,6 +6,8 @@ import os, re, sys, json, threading, zipfile
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from urllib.parse import urlparse, parse_qs
 import traceback
+import time
+import urllib.request
 
 
 class _SafeStream:
@@ -60,6 +62,7 @@ def err_text(e):
 
 
 ANDROID = "ANDROID_ARGUMENT" in os.environ
+HOST = os.environ.get("TT_HOST", "127.0.0.1")  # Termux: dat TT_HOST=0.0.0.0 de may khac vao duoc
 HERE = os.path.dirname(os.path.abspath(__file__))
 BG_PATH = os.path.join(HERE, "bg.mp4")
 LOGO_PATH = os.path.join(HERE, "icon.png")
@@ -94,6 +97,11 @@ BASE = get_base()
 os.environ.setdefault("HOME", BASE)
 JOBS = {}
 VID_EXT = (".mp4", ".webm", ".mov")
+IMG_EXT = (".jpg", ".jpeg", ".png", ".webp", ".heic")
+AUD_EXT = (".mp3", ".m4a", ".aac")
+WEB = os.environ.get("TT_WEB_BASE", "https://www.tiktok.com")
+UA = ("Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) "
+      "Chrome/124.0.0.0 Mobile Safari/537.36")
 
 
 def clean(u):
@@ -112,18 +120,120 @@ def list_videos(user):
     return [e for e in (info.get("entries") or []) if e]
 
 
-def count_videos(folder):
-    if not os.path.isdir(folder):
-        return 0
-    return sum(1 for f in os.listdir(folder) if f.endswith(VID_EXT))
+def _opener():
+    """Trinh tai web nho (co cookie, co chung chi certifi) de doc trang TikTok va tai anh."""
+    import ssl
+    import http.cookiejar
+    try:
+        import certifi
+        ctx = ssl.create_default_context(cafile=certifi.where())
+    except Exception:
+        ctx = ssl.create_default_context()
+    op = urllib.request.build_opener(
+        urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()),
+        urllib.request.HTTPSHandler(context=ctx),
+    )
+    op.addheaders = [("User-Agent", UA), ("Accept-Language", "en-US,en;q=0.9"),
+                     ("Referer", "https://www.tiktok.com/")]
+    return op
+
+
+def get_item(op, user, vid):
+    """Doc du lieu bai dang (itemStruct) tu trang TikTok."""
+    for kind in ("photo", "video"):
+        try:
+            html = op.open(f"{WEB}/@{user}/{kind}/{vid}", timeout=25).read().decode("utf-8", "replace")
+        except Exception:
+            continue
+        m = re.search(r'<script id="__UNIVERSAL_DATA_FOR_REHYDRATION__"[^>]*>(.*?)</script>', html, re.S)
+        if not m:
+            continue
+        try:
+            item = json.loads(m.group(1))["__DEFAULT_SCOPE__"]["webapp.video-detail"]["itemInfo"]["itemStruct"]
+        except Exception:
+            continue
+        if item:
+            return item
+    return None
+
+
+def photo_urls(op, user, vid):
+    """Lay danh sach link anh cua 1 bai dang dang anh (slideshow)."""
+    item = get_item(op, user, vid)
+    try:
+        return [i["imageURL"]["urlList"][0] for i in item["imagePost"]["images"]]
+    except Exception:
+        return []
+
+
+def save_music(op, user, vid, folder):
+    """Tai nhac nen cua bai dang. Tra ve (duong_dan, ten_bai, tac_gia) hoac None."""
+    item = get_item(op, user, vid)
+    try:
+        music = item["music"]
+        url = music.get("playUrl") or ""
+    except Exception:
+        return None
+    if not url:
+        return None
+    r = op.open(url, timeout=40)
+    data = r.read()
+    ctype = (r.headers.get("Content-Type") or "").lower()
+    m = re.search(r"\.(mp3|m4a|aac)$", urlparse(url).path, re.I)
+    if m:
+        ext = "." + m.group(1).lower()
+    elif "mp4" in ctype or "m4a" in ctype:
+        ext = ".m4a"
+    elif "aac" in ctype:
+        ext = ".aac"
+    else:
+        ext = ".mp3"
+    if not data:
+        return None
+    path = os.path.join(folder, f"{vid}_nhac{ext}")
+    with open(path, "wb") as f:
+        f.write(data)
+    return path, (music.get("title") or "").strip(), (music.get("authorName") or "").strip()
+
+
+def has_music(folder, vid):
+    return any(f.startswith(vid + "_nhac.") for f in os.listdir(folder))
+
+
+def save_photos(op, user, vid, folder):
+    """Tai het anh cua 1 bai dang. Tai du roi moi ghi file (khong de lai nua chung)."""
+    urls = photo_urls(op, user, vid)
+    datas = []
+    for u in urls:
+        datas.append((u, op.open(u, timeout=40).read()))
+    saved = []
+    for i, (u, data) in enumerate(datas, 1):
+        m = re.search(r"\.(jpe?g|png|webp|heic)$", urlparse(u).path, re.I)
+        ext = "." + m.group(1).lower() if m else ".jpg"
+        path = os.path.join(folder, f"{vid}_{i}{ext}")
+        with open(path, "wb") as f:
+            f.write(data)
+        saved.append(path)
+    return saved
+
+
+def has_item(folder, vid):
+    """Bai nay da tai chua? Tra ve 'video', 'photo' hoac None."""
+    for f in os.listdir(folder):
+        if f.startswith(vid + ".") and f.endswith(VID_EXT):
+            return "video"
+        if f.startswith(vid + "_") and f.endswith(IMG_EXT):
+            return "photo"
+    return None
 
 
 def run_download(user):
     job = JOBS[user]
+    mode = job.get("audio", "none")  # none = video + anh | only = chi nhac nen
+    chan = job.get("channel", user)  # ten kenh that (user co the la "<kenh>_nhac")
     folder = os.path.join(BASE, user)
     os.makedirs(folder, exist_ok=True)
-    job["done"] = count_videos(folder)
-    job["cur"] = 0
+    job.update(done=0, cur=0, photos=0, failed=0, music=0, nomusic=0)
 
     def hook(d):
         if d["status"] == "downloading":
@@ -131,17 +241,17 @@ def run_download(user):
             if tb:
                 job["cur"] = min(1, d.get("downloaded_bytes", 0) / tb)
         elif d["status"] == "finished":
-            job["done"] += 1
             job["cur"] = 0
 
     try:
         import yt_dlp
+        entries = list_videos(chan)
+        job["total"] = len(entries)
+        op = _opener()
         opts = {
             "outtmpl": os.path.join(folder, "%(id)s.%(ext)s"),
             "quiet": True,
-            "ignoreerrors": True,
             "progress_hooks": [hook],
-            "download_archive": os.path.join(folder, "_archive.txt"),
             "cachedir": False,
             "logger": _QuietLogger(),
             "noprogress": True,
@@ -149,13 +259,162 @@ def run_download(user):
             "no_color": True,
         }
         with yt_dlp.YoutubeDL(opts) as ydl:
-            ydl.download([f"https://www.tiktok.com/@{user}"])
-        job["done"] = count_videos(folder)
-        job["cur"] = 0
+            for e in entries:
+                vid = str(e.get("id") or "")
+                url = e.get("url") or ""
+                if not vid:
+                    m = re.search(r"/(\d{10,})", url)
+                    vid = m.group(1) if m else ""
+                if not vid:
+                    job["failed"] += 1
+                    continue
+                if not url.startswith("http"):
+                    url = f"{WEB}/@{chan}/video/{vid}"
+                ok = False
+                if mode != "only":
+                    kind = has_item(folder, vid)
+                    if not kind:
+                        if "/photo/" not in url:
+                            try:
+                                ydl.download([url])
+                            except Exception:
+                                pass
+                            kind = has_item(folder, vid)
+                        if not kind:
+                            try:
+                                if save_photos(op, chan, vid, folder):
+                                    kind = "photo"
+                                time.sleep(0.6)
+                            except Exception:
+                                pass
+                    if kind:
+                        ok = True
+                        if kind == "photo":
+                            job["photos"] += 1
+                if mode == "only":
+                    got = has_music(folder, vid)
+                    if not got:
+                        try:
+                            got = bool(save_music(op, chan, vid, folder))
+                            time.sleep(0.6)
+                        except Exception:
+                            got = False
+                    if got:
+                        job["music"] += 1
+                    else:
+                        job["nomusic"] += 1
+                    if mode == "only":
+                        ok = got
+                if ok:
+                    job["done"] += 1
+                else:
+                    job["failed"] += 1
+                job["cur"] = 0
         job["status"] = "done"
     except Exception as e:
         job["status"] = "error"
         job["error"] = err_text(e)
+
+
+def _download_video(url, folder):
+    import yt_dlp
+    opts = {
+        "outtmpl": os.path.join(folder, "%(id)s.%(ext)s"),
+        "format": "best[ext=mp4]/best",
+        "noplaylist": True,
+        "quiet": True,
+        "cachedir": False,
+        "logger": _QuietLogger(),
+        "noprogress": True,
+        "no_warnings": True,
+        "no_color": True,
+    }
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        info = ydl.extract_info(url, download=True)
+        path = None
+        try:
+            path = info["requested_downloads"][0]["filepath"]
+        except Exception:
+            pass
+        if not path or not os.path.isfile(path):
+            path = ydl.prepare_filename(info)
+    if not os.path.isfile(path):
+        vid = str(info.get("id") or "")
+        for f in os.listdir(folder):
+            if vid and f.startswith(vid + ".") and f.endswith(VID_EXT):
+                path = os.path.join(folder, f)
+                break
+    if not os.path.isfile(path) or not path.endswith(VID_EXT):
+        raise RuntimeError("Bài này không có video (có thể là bài ảnh)")
+    return {"name": os.path.basename(path), "title": (info.get("title") or "")[:80]}
+
+
+def _parse_link(op, url):
+    """Link bai TikTok (ke ca link rut gon) -> (user, id) hoac None."""
+    pat = r"@([\w.\-]+)/(?:video|photo)/(\d+)"
+    m = re.search(pat, url)
+    if not m:
+        try:
+            m = re.search(pat, op.open(url, timeout=25).geturl())  # link rut gon -> link that
+        except Exception:
+            m = None
+    return (m.group(1), m.group(2)) if m else None
+
+
+def _download_photo_post(url, folder):
+    """Bai dang anh: tai het anh, nen thanh 1 file ZIP."""
+    op = _opener()
+    ids = _parse_link(op, url)
+    if not ids:
+        return None
+    user, vid = ids
+    paths = save_photos(op, user, vid, folder)
+    if not paths:
+        return None
+    zpath = os.path.join(folder, f"{vid}_anh.zip")
+    with zipfile.ZipFile(zpath, "w", zipfile.ZIP_STORED) as z:
+        for p in paths:
+            z.write(p, os.path.basename(p))
+    return {"name": os.path.basename(zpath), "title": f"{len(paths)} ảnh"}
+
+
+def _download_music(url, folder):
+    op = _opener()
+    ids = _parse_link(op, url)
+    if not ids:
+        raise RuntimeError("Không đọc được ID bài đăng từ link này")
+    res = save_music(op, ids[0], ids[1], folder)
+    if not res:
+        raise RuntimeError("Bài này không có nhạc để tải (hoặc TikTok không cho lấy)")
+    path, title, author = res
+    name = (author + " - " + title) if author and title else (title or os.path.basename(path))
+    return {"name": os.path.basename(path), "title": name[:80]}
+
+
+def download_one(url, mode="media"):
+    """Tai 1 bai TikTok (video hoac anh) theo link, luu vao thu muc _single."""
+    url = (url or "").strip()
+    m = re.search(r"https?://[^\s]+", url)
+    if m:
+        url = m.group(0)
+    if "tiktok.com" not in url:
+        raise ValueError("Link không phải của TikTok")
+    folder = os.path.join(BASE, "_single")
+    os.makedirs(folder, exist_ok=True)
+    if mode == "audio":
+        return _download_music(url, folder)
+    first_err = None
+    if "/photo/" not in url:
+        try:
+            return _download_video(url, folder)
+        except Exception as e:
+            first_err = e
+    res = _download_photo_post(url, folder)
+    if res:
+        return res
+    if first_err:
+        raise first_err
+    raise RuntimeError("Không lấy được ảnh từ link này")
 
 
 def make_zip(user):
@@ -165,7 +424,7 @@ def make_zip(user):
     zpath = os.path.join(BASE, f"{user}.zip")
     with zipfile.ZipFile(zpath, "w", zipfile.ZIP_STORED) as z:
         for f in os.listdir(folder):
-            if f.endswith(VID_EXT):
+            if f.endswith(VID_EXT + IMG_EXT + AUD_EXT):
                 z.write(os.path.join(folder, f), f)
     return zpath
 
@@ -185,8 +444,10 @@ h2{font-family:'Orbitron',sans-serif;font-weight:800;font-size:24px;letter-spaci
   background:linear-gradient(90deg,#fff,var(--ice),#fff);background-size:200% 100%;-webkit-background-clip:text;background-clip:text;color:transparent;
   animation:shine 4s linear infinite;filter:drop-shadow(0 0 8px rgba(159,232,255,.55))}
 @keyframes shine{to{background-position:-200% 0}}
-input,button{width:100%;padding:13px;border-radius:12px;font-size:17px;margin-top:10px;font-family:inherit}
+input,button,select{width:100%;padding:13px;border-radius:12px;font-size:17px;margin-top:10px;font-family:inherit}
 input{background:rgba(255,255,255,.07);color:#fff;border:1px solid rgba(255,255,255,.22);backdrop-filter:blur(8px);-webkit-backdrop-filter:blur(8px);outline:0}
+select{background:rgba(255,255,255,.07);color:#fff;border:1px solid rgba(255,255,255,.22);outline:0;font-size:15px}
+select option{color:#000;background:#fff}
 input::placeholder{color:rgba(232,246,255,.5)}
 input:focus{border-color:var(--ice);box-shadow:0 0 14px rgba(159,232,255,.4)}
 button{background:rgba(255,255,255,.08);color:#fff;border:1px solid rgba(255,255,255,.4);cursor:pointer;font-family:'Orbitron',sans-serif;font-weight:500;font-size:13px;letter-spacing:2px;text-transform:uppercase;transition:.2s;backdrop-filter:blur(8px);-webkit-backdrop-filter:blur(8px)}
@@ -204,6 +465,8 @@ button:disabled{opacity:.35}
 .brand{display:flex;align-items:center;gap:12px;margin:0 0 14px}
 .brand img{width:58px;height:58px;border-radius:15px;box-shadow:0 0 18px rgba(159,232,255,.4);flex:none}
 .brand h2{margin:0}
+.lbl{font-family:'Orbitron',sans-serif;font-size:13px;letter-spacing:2px;text-transform:uppercase;color:var(--ice)}
+#os{margin-top:10px;color:rgba(232,246,255,.85);word-break:break-word}
 @media (prefers-reduced-motion:reduce){h2,.bar i::before{animation:none}}
 </style>
 <video id=bgv autoplay muted loop playsinline src="/bg.mp4"></video>
@@ -214,10 +477,25 @@ button:disabled{opacity:.35}
 <button onclick=check()>Kiểm tra kênh</button>
 <div class=card id=info style="display:none">
   <div id=txt></div>
-  <button id=dl onclick=start()>Tải toàn bộ video</button>
+  <button id=dl onclick=start()>Tải toàn bộ (video + ảnh)</button>
   <div class=bar><i id=bar></i></div>
   <div id=st></div>
   <button id=zip style="display:none" onclick=getZip()>Tải file ZIP</button>
+</div>
+<div class=card>
+  <div class=lbl>Tải 1 bài (video/ảnh) bằng link</div>
+  <input id=lk placeholder="Dán link video hoặc ảnh TikTok">
+  <button id=ob onclick=one()>Tải bài này</button>
+  <div id=os></div>
+  <button id=sv style="display:none" onclick=saveOne()>Lưu về máy</button>
+</div>
+<div class=card>
+  <div class=lbl>Tải nhạc nền</div>
+  <input id=mk placeholder="Link bài TikTok hoặc ID kênh (vd: @abc)">
+  <button id=mb onclick=music()>Tải nhạc</button>
+  <div class=bar><i id=mbar></i></div>
+  <div id=ms></div>
+  <button id=mv style="display:none" onclick=saveMusic()>Lưu về máy</button>
 </div>
 </main>
 <script>
@@ -281,7 +559,7 @@ async function check(){
   const d=await r.json();
   if(d.error){$('txt').textContent='Lỗi: '+d.error;return}
   user=d.user;total=d.count;
-  $('txt').innerHTML='@'+user+' có <b id=num>0</b> video';
+  $('txt').innerHTML='@'+user+' có <b id=num>0</b> bài đăng (video + ảnh)';
   countUp($('num'),total);
   $('dl').disabled=total==0;
 }
@@ -294,12 +572,68 @@ async function poll(){
   const d=await (await fetch('/api/progress?user='+user)).json();
   const frac=d.total?Math.min(1,(d.done+(d.cur||0))/d.total):0;
   $('bar').style.width=(d.status=='done'?100:Math.max(3,frac*100))+'%';
-  $('st').textContent='Đã tải '+d.done+'/'+d.total;
+  const ex=(d.photos?' · '+d.photos+' bài ảnh':'')+(d.failed?' · lỗi '+d.failed:'');
+  $('st').textContent='Đã tải '+d.done+'/'+d.total+ex;
   if(d.status!='running'){clearInterval(timer);$('dl').disabled=false;
-    $('st').textContent=d.status=='done'?'Xong! '+d.done+' video':'Lỗi: '+d.error;
+    $('st').textContent=d.status=='done'?'Xong! '+d.done+'/'+d.total+ex:'Lỗi: '+d.error;
     $('zip').style.display='block';}
 }
 function getZip(){location='/api/zip?user='+user}
+let oneFile="";
+$('lk').addEventListener('keydown',e=>{if(e.key=='Enter')one()});
+$('lk').addEventListener('focus',e=>e.target.select());
+async function one(){
+  const url=$('lk').value.trim();
+  $('sv').style.display='none';
+  if(!url){$('os').textContent='Dán link video vào trước nha';return}
+  $('ob').disabled=true;$('os').textContent='Đang tải, chờ chút...';
+  try{
+    const r=await fetch('/api/one',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({url})});
+    const d=await r.json();
+    if(d.error){$('os').textContent='Lỗi: '+d.error}
+    else{oneFile=d.name;$('os').textContent='Xong: '+(d.title||d.name);$('sv').style.display='block'}
+  }catch(e){$('os').textContent='Lỗi: '+e}
+  $('ob').disabled=false;
+}
+let mTimer=null,mSave='';
+function mReset(){clearInterval(mTimer);$('mv').style.display='none';$('mbar').style.width='0';$('mbar').style.opacity=0;mSave=''}
+async function music(){
+  const v=$('mk').value.trim();
+  mReset();
+  if(!v){$('ms').textContent='Dán link bài hoặc nhập ID kênh trước nha';return}
+  $('mb').disabled=true;
+  const isPost=/\/(video|photo)\/\d+|\/\/(vm|vt)\.tiktok\.com|tiktok\.com\/t\//i.test(v);
+  try{
+    if(isPost){
+      $('ms').textContent='Đang tải nhạc, chờ chút...';
+      const r=await fetch('/api/one',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({url:v,mode:'audio'})});
+      const d=await r.json();
+      if(d.error){$('ms').textContent='Lỗi: '+d.error}
+      else{mSave='/api/file?name='+encodeURIComponent(d.name);$('ms').textContent='Xong: '+(d.title||d.name);$('mv').style.display='block'}
+    }else{
+      $('ms').textContent='Đang lấy danh sách bài của kênh...';
+      const r=await fetch('/api/download',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({user:v,total:0,music:true})});
+      const d=await r.json();
+      if(d.error){$('ms').textContent='Lỗi: '+d.error}
+      else{
+        const key=d.key;$('mbar').style.opacity=1;
+        mTimer=setInterval(async()=>{
+          const p=await (await fetch('/api/progress?user='+encodeURIComponent(key))).json();
+          const ex=(p.nomusic?' · không lấy được '+p.nomusic:'');
+          if(p.total){$('mbar').style.width=Math.max(3,(p.music+p.nomusic)/p.total*100)+'%';$('ms').textContent='Đã tải nhạc '+(p.music||0)+'/'+p.total+ex}
+          if(p.status=='done'){clearInterval(mTimer);$('ms').textContent='Xong! '+(p.music||0)+'/'+p.total+' nhạc'+ex;
+            if(p.music){mSave='/api/zip?user='+encodeURIComponent(key);$('mv').textContent='Tải file ZIP nhạc';$('mv').style.display='block'}
+            $('mb').disabled=false}
+          else if(p.status=='error'){clearInterval(mTimer);$('ms').textContent='Lỗi: '+p.error;$('mb').disabled=false}
+        },700);
+        return;
+      }
+    }
+  }catch(e){$('ms').textContent='Lỗi: '+e}
+  $('mb').disabled=false;
+}
+function saveMusic(){if(mSave)location=mSave}
+function saveOne(){location='/api/file?name='+encodeURIComponent(oneFile)}
 </script>"""
 PAGE_BYTES = PAGE.encode("utf-8")
 
@@ -384,6 +718,12 @@ class Handler(BaseHTTPRequestHandler):
                     self._json({"error": err_text(e)}, 500)
             elif u.path == "/api/progress":
                 self._json(JOBS.get(user, {"status": "idle", "done": 0, "total": 0}))
+            elif u.path == "/api/file":
+                name = os.path.basename(q.get("name", [""])[0])
+                fp = os.path.join(BASE, "_single", name)
+                if not name or not os.path.isfile(fp):
+                    return self._send(404, "Chưa có file".encode("utf-8"), "text/plain; charset=utf-8")
+                self._file(fp, {".zip": "application/zip", ".mp3": "audio/mpeg", ".m4a": "audio/mp4", ".aac": "audio/aac"}.get(os.path.splitext(name)[1].lower(), "video/mp4"), name=name)
             elif u.path == "/api/zip":
                 zp = make_zip(user)
                 if not zp:
@@ -401,18 +741,29 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         try:
-            if urlparse(self.path).path != "/api/download":
+            path_ = urlparse(self.path).path
+            if path_ == "/api/one":
+                n = int(self.headers.get("Content-Length") or 0)
+                data = json.loads(self.rfile.read(n) or b"{}")
+                try:
+                    return self._json(download_one(data.get("url", ""), data.get("mode", "media")))
+                except ValueError as e:
+                    return self._json({"error": str(e)}, 400)
+            if path_ != "/api/download":
                 return self._send(404, b"not found", "text/plain")
             n = int(self.headers.get("Content-Length") or 0)
             data = json.loads(self.rfile.read(n) or b"{}")
             user = clean(data.get("user", ""))
             total = int(data.get("total", 0))
+            music = bool(data.get("music"))
             if not user:
                 return self._json({"error": "Chưa nhập ID"}, 400)
-            if JOBS.get(user, {}).get("status") != "running":
-                JOBS[user] = {"total": total, "done": 0, "cur": 0, "status": "running", "error": ""}
-                threading.Thread(target=run_download, args=(user,), daemon=True).start()
-            self._json({"ok": True})
+            key = user + "_nhac" if music else user
+            if JOBS.get(key, {}).get("status") != "running":
+                JOBS[key] = {"total": total, "done": 0, "cur": 0, "status": "running", "error": "",
+                             "audio": "only" if music else "none", "channel": user}
+                threading.Thread(target=run_download, args=(key,), daemon=True).start()
+            self._json({"ok": True, "key": key})
         except (BrokenPipeError, ConnectionResetError):
             pass
         except Exception as e:
@@ -425,7 +776,7 @@ class Handler(BaseHTTPRequestHandler):
 def start_server():
     for port in range(5000, 5011):
         try:
-            srv = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+            srv = ThreadingHTTPServer((HOST, port), Handler)
             break
         except OSError:
             continue
@@ -506,7 +857,17 @@ if __name__ == "__main__":
         run_android()
     else:
         p = start_server()
-        print(f"Mở trình duyệt: http://127.0.0.1:{p}")
+        print(f"Mở trình duyệt trên máy này: http://127.0.0.1:{p}")
+        if HOST != "127.0.0.1":
+            try:
+                import socket
+                _s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                _s.connect(("8.8.8.8", 80))
+                ip = _s.getsockname()[0]
+                _s.close()
+                print(f"Máy khác cùng Wi-Fi mở: http://{ip}:{p}")
+            except Exception:
+                print(f"Máy khác cùng Wi-Fi mở: http://<IP-điện-thoại>:{p}")
         try:
             threading.Event().wait()
         except KeyboardInterrupt:
