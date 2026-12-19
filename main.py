@@ -51,6 +51,9 @@ class _QuietLogger:
         _QuietLogger.last = str(msg)[:200]
 
 
+_LAST = {"web": ""}
+
+
 def err_text(e):
     """Thong bao loi kem vi tri file:dong de de tim loi."""
     try:
@@ -139,18 +142,22 @@ def _opener():
 
 
 def get_item(op, user, vid):
-    """Doc du lieu bai dang (itemStruct) tu trang TikTok."""
+    """Doc du lieu bai dang (itemStruct) tu trang TikTok. Ly do that bai nam trong _LAST['web']."""
+    _LAST["web"] = ""
     for kind in ("photo", "video"):
         try:
             html = op.open(f"{WEB}/@{user}/{kind}/{vid}", timeout=25).read().decode("utf-8", "replace")
-        except Exception:
+        except Exception as e:
+            _LAST["web"] = ("mở trang lỗi: %s" % e)[:120]
             continue
         m = re.search(r'<script id="__UNIVERSAL_DATA_FOR_REHYDRATION__"[^>]*>(.*?)</script>', html, re.S)
         if not m:
+            _LAST["web"] = "trang không có dữ liệu bài (TikTok chặn hoặc đòi xác minh)"
             continue
         try:
             item = json.loads(m.group(1))["__DEFAULT_SCOPE__"]["webapp.video-detail"]["itemInfo"]["itemStruct"]
         except Exception:
+            _LAST["web"] = "trang không có bài này (bị xoá, ẩn hoặc TikTok chặn)"
             continue
         if item:
             return item
@@ -271,22 +278,25 @@ def run_download(user):
                 if not url.startswith("http"):
                     url = f"{WEB}/@{chan}/video/{vid}"
                 ok = False
+                why = []
                 if mode != "only":
                     kind = has_item(folder, vid)
                     if not kind:
                         if "/photo/" not in url:
                             try:
                                 ydl.download([url])
-                            except Exception:
-                                pass
+                            except Exception as ex:
+                                why.append("tải video: " + str(ex).replace("ERROR: ", "")[:150])
                             kind = has_item(folder, vid)
                         if not kind:
                             try:
                                 if save_photos(op, chan, vid, folder):
                                     kind = "photo"
+                                else:
+                                    why.append("ảnh: " + (_LAST["web"] or "không có ảnh"))
                                 time.sleep(0.6)
-                            except Exception:
-                                pass
+                            except Exception as ex:
+                                why.append("ảnh: " + str(ex)[:100])
                     if kind:
                         ok = True
                         if kind == "photo":
@@ -296,9 +306,12 @@ def run_download(user):
                     if not got:
                         try:
                             got = bool(save_music(op, chan, vid, folder))
+                            if not got:
+                                why.append("nhạc: " + (_LAST["web"] or "bài không có nhạc để lấy"))
                             time.sleep(0.6)
-                        except Exception:
+                        except Exception as ex:
                             got = False
+                            why.append("nhạc: " + str(ex)[:100])
                     if got:
                         job["music"] += 1
                     else:
@@ -309,6 +322,8 @@ def run_download(user):
                     job["done"] += 1
                 else:
                     job["failed"] += 1
+                    if why:
+                        job["lasterr"] = ("bài %s → " % vid + " | ".join(why))[:420]
                 job["cur"] = 0
         job["status"] = "done"
     except Exception as e:
@@ -448,6 +463,7 @@ input,button,select{width:100%;padding:13px;border-radius:12px;font-size:17px;ma
 input{background:rgba(255,255,255,.07);color:#fff;border:1px solid rgba(255,255,255,.22);backdrop-filter:blur(8px);-webkit-backdrop-filter:blur(8px);outline:0}
 select{background:rgba(255,255,255,.07);color:#fff;border:1px solid rgba(255,255,255,.22);outline:0;font-size:15px}
 select option{color:#000;background:#fff}
+#st,#ms,#os{white-space:pre-wrap;word-break:break-word}
 input::placeholder{color:rgba(232,246,255,.5)}
 input:focus{border-color:var(--ice);box-shadow:0 0 14px rgba(159,232,255,.4)}
 button{background:rgba(255,255,255,.08);color:#fff;border:1px solid rgba(255,255,255,.4);cursor:pointer;font-family:'Orbitron',sans-serif;font-weight:500;font-size:13px;letter-spacing:2px;text-transform:uppercase;transition:.2s;backdrop-filter:blur(8px);-webkit-backdrop-filter:blur(8px)}
@@ -573,9 +589,10 @@ async function poll(){
   const frac=d.total?Math.min(1,(d.done+(d.cur||0))/d.total):0;
   $('bar').style.width=(d.status=='done'?100:Math.max(3,frac*100))+'%';
   const ex=(d.photos?' · '+d.photos+' bài ảnh':'')+(d.failed?' · lỗi '+d.failed:'');
-  $('st').textContent='Đã tải '+d.done+'/'+d.total+ex;
+  const le=d.lasterr?'\nLỗi gần nhất: '+d.lasterr:'';
+  $('st').textContent='Đã tải '+d.done+'/'+d.total+ex+le;
   if(d.status!='running'){clearInterval(timer);$('dl').disabled=false;
-    $('st').textContent=d.status=='done'?'Xong! '+d.done+'/'+d.total+ex:'Lỗi: '+d.error;
+    $('st').textContent=d.status=='done'?'Xong! '+d.done+'/'+d.total+ex+le:'Lỗi: '+d.error;
     $('zip').style.display='block';}
 }
 function getZip(){location='/api/zip?user='+user}
@@ -620,8 +637,8 @@ async function music(){
         mTimer=setInterval(async()=>{
           const p=await (await fetch('/api/progress?user='+encodeURIComponent(key))).json();
           const ex=(p.nomusic?' · không lấy được '+p.nomusic:'');
-          if(p.total){$('mbar').style.width=Math.max(3,(p.music+p.nomusic)/p.total*100)+'%';$('ms').textContent='Đã tải nhạc '+(p.music||0)+'/'+p.total+ex}
-          if(p.status=='done'){clearInterval(mTimer);$('ms').textContent='Xong! '+(p.music||0)+'/'+p.total+' nhạc'+ex;
+          if(p.total){$('mbar').style.width=Math.max(3,(p.music+p.nomusic)/p.total*100)+'%';$('ms').textContent='Đã tải nhạc '+(p.music||0)+'/'+p.total+ex+(p.lasterr?'\nLỗi gần nhất: '+p.lasterr:'')}
+          if(p.status=='done'){clearInterval(mTimer);$('ms').textContent='Xong! '+(p.music||0)+'/'+p.total+' nhạc'+ex+(p.lasterr?'\nLỗi gần nhất: '+p.lasterr:'');
             if(p.music){mSave='/api/zip?user='+encodeURIComponent(key);$('mv').textContent='Tải file ZIP nhạc';$('mv').style.display='block'}
             $('mb').disabled=false}
           else if(p.status=='error'){clearInterval(mTimer);$('ms').textContent='Lỗi: '+p.error;$('mb').disabled=false}
