@@ -52,6 +52,14 @@ class _QuietLogger:
         _QuietLogger.last = str(msg)[:200]
 
 
+def only_video(info, incomplete=False):
+    """Bo loc cua yt-dlp: neu moi dinh dang deu la am thanh (bai anh) thi KHONG tai."""
+    fm = info.get("formats") or []
+    if fm and all(f.get("vcodec") == "none" for f in fm):
+        return "bài ảnh, không có video"
+    return None
+
+
 _LAST = {"web": ""}
 
 
@@ -175,6 +183,23 @@ def _warm(op):
         pass
 
 
+def _fetch(op, url):
+    """Doc 1 trang web. Thu bang mang cua yt-dlp truoc (neu co), loi thi thu duong tu viet."""
+    ydl = getattr(op, "ydl", None)
+    first = None
+    if ydl is not None:
+        try:
+            return ydl.urlopen(url).read().decode("utf-8", "replace")
+        except Exception as e:
+            first = e
+    try:
+        return op.open(url, timeout=25).read().decode("utf-8", "replace")
+    except Exception as e:
+        if first is not None and is_rate_limited(first):
+            raise first
+        raise
+
+
 def get_item(op, user, vid):
     """Doc du lieu bai dang (itemStruct) tu trang TikTok. Ly do that bai nam trong _LAST['web']."""
     _LAST["web"] = ""
@@ -182,9 +207,11 @@ def get_item(op, user, vid):
     for attempt in (1, 2):
         for kind in ("photo", "video"):
             try:
-                html = op.open(f"{WEB}/@{user}/{kind}/{vid}", timeout=25).read().decode("utf-8", "replace")
+                html = _fetch(op, f"{WEB}/@{user}/{kind}/{vid}")
             except Exception as e:
-                code = getattr(e, "code", None)
+                code = getattr(e, "status", None) or getattr(e, "code", None)
+                if code is None and is_rate_limited(e):
+                    code = 429
                 _LAST["web"] = ("TikTok trả lỗi HTTP %s" % code) if code else ("mở trang lỗi: %s" % e)[:120]
                 if code == 429:
                     return None
@@ -228,7 +255,13 @@ def save_photos(op, user, vid, folder):
     urls = photo_urls(op, user, vid)
     datas = []
     for u in urls:
-        datas.append((u, op.open(u, timeout=40).read()))
+        try:
+            datas.append((u, op.open(u, timeout=40).read()))
+        except Exception:
+            ydl = getattr(op, "ydl", None)
+            if ydl is None:
+                raise
+            datas.append((u, ydl.urlopen(u).read()))
     saved = []
     for i, (u, data) in enumerate(datas, 1):
         m = re.search(r"\.(jpe?g|png|webp|heic)$", urlparse(u).path, re.I)
@@ -255,28 +288,64 @@ def has_item(folder, vid):
     return None
 
 
+def _entry_id(e):
+    vid = str(e.get("id") or "")
+    if not vid:
+        m = re.search(r"/(\d{10,})", e.get("url") or "")
+        vid = m.group(1) if m else ""
+    return vid
+
+
+def _entry_title(e):
+    return " ".join(str(e.get("title") or e.get("description") or "").split())[:40]
+
+
+def _item_note(folder, vid, kind):
+    """Ghi chu ket qua cua 1 bai: dung luong video hoac so anh."""
+    files = [f for f in os.listdir(folder) if f.startswith(vid)]
+    if kind == "photo":
+        return "%d ảnh" % len([f for f in files if f.endswith(IMG_EXT)])
+    size = sum(os.path.getsize(os.path.join(folder, f)) for f in files if f.endswith(VID_EXT))
+    return "%.1f MB" % (size / 1048576.0)
+
+
 def run_download(user):
     job = JOBS[user]
     folder = os.path.join(BASE, user)
     os.makedirs(folder, exist_ok=True)
     job.update(done=0, cur=0, photos=0, failed=0)
+    for f in os.listdir(folder):  # don file nhac con sot tu ban cu
+        if f.endswith((".mp3", ".m4a", ".aac")):
+            try:
+                os.remove(os.path.join(folder, f))
+            except OSError:
+                pass
+
+    state = {"it": None}
 
     def hook(d):
+        it = state["it"]
         if d["status"] == "downloading":
             tb = d.get("total_bytes") or d.get("total_bytes_estimate")
             if tb:
                 job["cur"] = min(1, d.get("downloaded_bytes", 0) / tb)
+            if it is not None:
+                it["k"] = "video"
+                it["n"] = "đang tải %d%%" % int(job["cur"] * 100)
         elif d["status"] == "finished":
             job["cur"] = 0
 
     try:
         import yt_dlp
         entries = list_videos(user)
+        items = [{"i": _entry_id(e), "t": _entry_title(e), "s": "w", "k": "", "n": ""} for e in entries]
+        job["items"] = items
         job["total"] = len(entries)
         op = _opener()
         opts = {
             "outtmpl": os.path.join(folder, "%(id)s.%(ext)s"),
             "quiet": True,
+            "match_filter": only_video,
             "progress_hooks": [hook],
             "cachedir": False,
             "logger": _QuietLogger(),
@@ -287,20 +356,23 @@ def run_download(user):
         limited = 0  # so bai lien tiep bi TikTok gioi han
         walled = 0   # so bai lien tiep trang bi TikTok chan (bat xac minh)
         with yt_dlp.YoutubeDL(opts) as ydl:
-            for e in entries:
-                vid = str(e.get("id") or "")
+            op.ydl = ydl
+            for idx, e in enumerate(entries):
+                it = items[idx]
+                vid = it["i"]
                 url = e.get("url") or ""
                 if not vid:
-                    m = re.search(r"/(\d{10,})", url)
-                    vid = m.group(1) if m else ""
-                if not vid:
+                    it.update(s="fail", n="không đọc được ID bài")
                     job["failed"] += 1
                     continue
                 if not url.startswith("http"):
                     url = f"{WEB}/@{user}/video/{vid}"
+                it.update(s="r", n="đang tải...")
+                state["it"] = it
                 why = []
                 _QuietLogger.warn = ""
                 kind = has_item(folder, vid)
+                had = bool(kind)
                 if not kind:
                     # thu yt-dlp truoc, ca voi bai anh (yt-dlp moi co the ho tro)
                     try:
@@ -309,12 +381,14 @@ def run_download(user):
                         why.append("tải video: " + str(ex).replace("ERROR: ", "")[:150])
                     kind = has_item(folder, vid)
                     if not kind and not why:
-                        left = [f for f in os.listdir(folder) if f.startswith(vid)]
-                        why.append("yt-dlp chạy xong nhưng không có video/ảnh (file: %s%s)" % (
-                            ", ".join(left)[:60] or "không có", "; " + _QuietLogger.warn if _QuietLogger.warn else ""))
+                        left = [f for f in os.listdir(folder)
+                                if f.startswith(vid) and not f.endswith((".mp3", ".m4a", ".aac"))]
+                        if left:
+                            why.append("yt-dlp để lại file lạ: " + ", ".join(left)[:60])
                     if not kind and walled >= 3:
                         why.append("bỏ qua tải ảnh qua trang vì TikTok đang chặn")
                     elif not kind:
+                        it.update(k="photo", n="đang tải ảnh...")
                         try:
                             if save_photos(op, user, vid, folder):
                                 kind = "photo"
@@ -325,13 +399,22 @@ def run_download(user):
                             time.sleep(PAUSE)
                         except Exception as ex:
                             why.append("ảnh: " + str(ex)[:100])
+                for f in os.listdir(folder):  # don file nhac yt-dlp de lai (bai anh)
+                    if f.startswith(vid) and f.endswith((".mp3", ".m4a", ".aac")):
+                        try:
+                            os.remove(os.path.join(folder, f))
+                        except OSError:
+                            pass
+                state["it"] = None
                 if kind:
                     job["done"] += 1
                     limited = 0
                     if kind == "photo":
                         job["photos"] += 1
+                    it.update(s="ok", k=kind, n=("đã có sẵn · " if had else "") + _item_note(folder, vid, kind))
                 else:
                     job["failed"] += 1
+                    it.update(s="fail", n=(why[0] if why else "không tải được")[:90])
                     if why:
                         job["lasterr"] = ("bài %s → " % vid + " | ".join(why))[:420]
                     limited = limited + 1 if is_rate_limited(" ".join(why)) else 0
@@ -349,6 +432,7 @@ def _download_video(url, folder):
     opts = {
         "outtmpl": os.path.join(folder, "%(id)s.%(ext)s"),
         "format": "best[ext=mp4]/best",
+        "match_filter": only_video,
         "noplaylist": True,
         "quiet": True,
         "cachedir": False,
@@ -359,6 +443,8 @@ def _download_video(url, folder):
     }
     with yt_dlp.YoutubeDL(opts) as ydl:
         info = ydl.extract_info(url, download=True)
+        if not info:
+            raise RuntimeError("Bài này không có video (có thể là bài ảnh)")
         path = None
         try:
             path = info["requested_downloads"][0]["filepath"]
@@ -392,6 +478,12 @@ def _parse_link(op, url):
 def _download_photo_post(url, folder):
     """Bai dang anh: tai het anh, nen thanh 1 file ZIP."""
     op = _opener()
+    try:
+        import yt_dlp
+        op.ydl = yt_dlp.YoutubeDL({"quiet": True, "logger": _QuietLogger(), "noprogress": True,
+                                   "no_warnings": True, "cachedir": False})
+    except Exception:
+        pass
     ids = _parse_link(op, url)
     if not ids:
         return None
@@ -464,6 +556,9 @@ input{background:rgba(255,255,255,.07);color:#fff;border:1px solid rgba(255,255,
 select{background:rgba(255,255,255,.07);color:#fff;border:1px solid rgba(255,255,255,.22);outline:0;font-size:15px}
 select option{color:#000;background:#fff}
 #st,#ms,#os{white-space:pre-wrap;word-break:break-word}
+.lst{display:none;max-height:300px;overflow:auto;margin-top:12px;border-top:1px solid rgba(255,255,255,.12);font-size:14px;-webkit-overflow-scrolling:touch}
+.row{padding:7px 2px;border-bottom:1px solid rgba(255,255,255,.07);word-break:break-word;color:rgba(232,246,255,.7)}
+.row.r{color:#fff}.row.ok{color:rgba(232,246,255,.95)}.row.fail{color:#ffb3bf}
 input::placeholder{color:rgba(232,246,255,.5)}
 input:focus{border-color:var(--ice);box-shadow:0 0 14px rgba(159,232,255,.4)}
 button{background:rgba(255,255,255,.08);color:#fff;border:1px solid rgba(255,255,255,.4);cursor:pointer;font-family:'Orbitron',sans-serif;font-weight:500;font-size:13px;letter-spacing:2px;text-transform:uppercase;transition:.2s;backdrop-filter:blur(8px);-webkit-backdrop-filter:blur(8px)}
@@ -496,6 +591,7 @@ button:disabled{opacity:.35}
   <button id=dl onclick=start()>Tải toàn bộ (video + ảnh)</button>
   <div class=bar><i id=bar></i></div>
   <div id=st></div>
+  <div id=lst class=lst></div>
   <button id=zip style="display:none" onclick=getZip()>Tải file ZIP</button>
 </div>
 <div class=card>
@@ -555,8 +651,24 @@ function countUp(el,n){
 
 $('u').addEventListener('keydown',e=>{if(e.key=='Enter')check()});
 $('u').addEventListener('focus',e=>e.target.select());
+function esc(t){return String(t).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
+function renderList(items){
+  const el=$('lst');
+  if(!items||!items.length){el.style.display='none';el.innerHTML='';return}
+  el.style.display='block';
+  el.innerHTML=items.map((x,n)=>{
+    const s=x.s||'w';
+    const ic=s=='ok'?'✅':s=='fail'?'❌':s=='r'?'⬇️':'⏳';
+    const k=x.k=='video'?'🎬 Video':x.k=='photo'?'🖼️ Ảnh':'Bài';
+    const name=x.t||('...'+String(x.i).slice(-6));
+    return '<div class="row '+s+'">'+ic+' <b>'+(n+1)+'.</b> '+k+' · '+esc(name)+(x.n?' · '+esc(x.n):'')+'</div>';
+  }).join('');
+  const run=el.querySelector('.row.r');
+  if(run&&!el.dataset.hold)el.scrollTop=Math.max(0,run.offsetTop-el.clientHeight/2);
+}
+$('lst').addEventListener('touchstart',()=>{$('lst').dataset.hold='1'},{passive:true});
 function resetUI(){
-  clearInterval(timer);
+  clearInterval(timer);delete $('lst').dataset.hold;renderList(null);
   $('bar').style.opacity=0;$('bar').style.width='0';
   $('st').textContent='';$('zip').style.display='none';
 }
@@ -569,10 +681,12 @@ async function check(){
   user=d.user;total=d.count;
   $('txt').innerHTML='@'+user+' có <b id=num>0</b> bài đăng (video + ảnh)';
   countUp($('num'),total);
+  renderList(d.items);
   $('dl').disabled=total==0;
 }
 async function start(){
   $('dl').disabled=true;$('bar').style.opacity=1;$('bar').style.width='3%';
+  delete $('lst').dataset.hold;
   await fetch('/api/download',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({user,total})});
   timer=setInterval(poll,700);
 }
@@ -582,7 +696,9 @@ async function poll(){
   $('bar').style.width=(d.status=='done'?100:Math.max(3,frac*100))+'%';
   const ex=(d.photos?' · '+d.photos+' bài ảnh':'')+(d.failed?' · lỗi '+d.failed:'');
   const le=d.lasterr?'\nLỗi gần nhất: '+d.lasterr:'';
-  $('st').textContent='Đã tải '+d.done+'/'+d.total+ex+le;
+  const run=(d.items||[]).findIndex(x=>x.s=='r');
+  $('st').textContent='Đã tải '+d.done+'/'+d.total+ex+(run>=0?'\nĐang tải bài '+(run+1)+'/'+d.total:'')+le;
+  renderList(d.items);
   if(d.status!='running'){clearInterval(timer);$('dl').disabled=false;
     $('st').textContent=d.status=='done'?'Xong! '+d.done+'/'+d.total+ex+le:'Lỗi: '+d.error;
     $('zip').style.display='block';}
@@ -684,7 +800,7 @@ class Handler(BaseHTTPRequestHandler):
                     return self._json({"error": "Chưa nhập ID"}, 400)
                 try:
                     vids = list_videos(user)
-                    self._json({"user": user, "count": len(vids)})
+                    self._json({"user": user, "count": len(vids), "items": [{"i": _entry_id(e), "t": _entry_title(e)} for e in vids]})
                 except Exception as e:
                     self._json({"error": err_text(e)}, 500)
             elif u.path == "/api/progress":
