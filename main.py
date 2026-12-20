@@ -35,8 +35,9 @@ for _n in ("stdout", "stderr", "__stdout__", "__stderr__"):
 
 
 class _QuietLogger:
-    """Logger rieng cho yt-dlp: khong ghi ra stdout/stderr, chi nho dong loi cuoi."""
+    """Logger rieng cho yt-dlp: khong ghi ra stdout/stderr, chi nho dong loi/canh bao cuoi."""
     last = ""
+    warn = ""
 
     def debug(self, msg):
         pass
@@ -45,7 +46,7 @@ class _QuietLogger:
         pass
 
     def warning(self, msg):
-        pass
+        _QuietLogger.warn = str(msg)[:150]
 
     def error(self, msg):
         _QuietLogger.last = str(msg)[:200]
@@ -54,8 +55,19 @@ class _QuietLogger:
 _LAST = {"web": ""}
 
 
+RATE_MSG = ("TikTok đang giới hạn tốc độ (lỗi 429) vì nhận quá nhiều yêu cầu. "
+            "Đợi 30-60 phút hoặc đổi mạng (Wi-Fi sang 4G), rồi bấm tải lại. Bài đã tải được vẫn giữ nguyên.")
+
+
+def is_rate_limited(text):
+    t = str(text)
+    return "429" in t or "Too Many Requests" in t
+
+
 def err_text(e):
     """Thong bao loi kem vi tri file:dong de de tim loi."""
+    if is_rate_limited(e):
+        return RATE_MSG
     try:
         tb = traceback.extract_tb(e.__traceback__)
         where = " < ".join("%s:%s" % (os.path.basename(f.filename), f.lineno) for f in tb[-3:])
@@ -104,7 +116,7 @@ IMG_EXT = (".jpg", ".jpeg", ".png", ".webp", ".heic")
 WEB = os.environ.get("TT_WEB_BASE", "https://www.tiktok.com")
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) "
       "Chrome/131.0.0.0 Safari/537.36")
-PAUSE = 0 if os.environ.get("TT_FAST") else 1.5        # nghi giua cac bai de TikTok do chan
+PAUSE = 0 if os.environ.get("TT_FAST") else 2.5        # nghi giua cac bai de TikTok do chan
 RETRY_WAIT = 0 if os.environ.get("TT_FAST") else 3     # cho truoc khi thu lai
 STATUS_TEXT = {10101: "lỗi phía TikTok", 10204: "bài không tồn tại", 10216: "bài đã bị gỡ",
                10222: "bài riêng tư", 10223: "bài giới hạn độ tuổi", 10225: "bài bị chặn ở khu vực này"}
@@ -174,6 +186,8 @@ def get_item(op, user, vid):
             except Exception as e:
                 code = getattr(e, "code", None)
                 _LAST["web"] = ("TikTok trả lỗi HTTP %s" % code) if code else ("mở trang lỗi: %s" % e)[:120]
+                if code == 429:
+                    return None
                 continue
             m = re.search(r'<script id="__UNIVERSAL_DATA_FOR_REHYDRATION__"[^>]*>(.*?)</script>', html, re.S)
             if not m:
@@ -229,9 +243,14 @@ def save_photos(op, user, vid, folder):
 def has_item(folder, vid):
     """Bai nay da tai chua? Tra ve 'video', 'photo' hoac None."""
     for f in os.listdir(folder):
-        if f.startswith(vid + ".") and f.endswith(VID_EXT):
+        if not f.startswith(vid):
+            continue
+        rest = f[len(vid):]
+        if rest[:1].isdigit():  # la ID khac
+            continue
+        if f.endswith(VID_EXT) and rest.startswith("."):
             return "video"
-        if f.startswith(vid + "_") and f.endswith(IMG_EXT):
+        if f.endswith(IMG_EXT):
             return "photo"
     return None
 
@@ -265,6 +284,8 @@ def run_download(user):
             "no_warnings": True,
             "no_color": True,
         }
+        limited = 0  # so bai lien tiep bi TikTok gioi han
+        walled = 0   # so bai lien tiep trang bi TikTok chan (bat xac minh)
         with yt_dlp.YoutubeDL(opts) as ydl:
             for e in entries:
                 vid = str(e.get("id") or "")
@@ -278,6 +299,7 @@ def run_download(user):
                 if not url.startswith("http"):
                     url = f"{WEB}/@{user}/video/{vid}"
                 why = []
+                _QuietLogger.warn = ""
                 kind = has_item(folder, vid)
                 if not kind:
                     # thu yt-dlp truoc, ca voi bai anh (yt-dlp moi co the ho tro)
@@ -286,23 +308,35 @@ def run_download(user):
                     except Exception as ex:
                         why.append("tải video: " + str(ex).replace("ERROR: ", "")[:150])
                     kind = has_item(folder, vid)
-                    if not kind:
+                    if not kind and not why:
+                        left = [f for f in os.listdir(folder) if f.startswith(vid)]
+                        why.append("yt-dlp chạy xong nhưng không có video/ảnh (file: %s%s)" % (
+                            ", ".join(left)[:60] or "không có", "; " + _QuietLogger.warn if _QuietLogger.warn else ""))
+                    if not kind and walled >= 3:
+                        why.append("bỏ qua tải ảnh qua trang vì TikTok đang chặn")
+                    elif not kind:
                         try:
                             if save_photos(op, user, vid, folder):
                                 kind = "photo"
+                                walled = 0
                             else:
                                 why.append("ảnh: " + (_LAST["web"] or "không có ảnh"))
+                                walled = walled + 1 if "chặn" in _LAST["web"] else 0
                             time.sleep(PAUSE)
                         except Exception as ex:
                             why.append("ảnh: " + str(ex)[:100])
                 if kind:
                     job["done"] += 1
+                    limited = 0
                     if kind == "photo":
                         job["photos"] += 1
                 else:
                     job["failed"] += 1
                     if why:
                         job["lasterr"] = ("bài %s → " % vid + " | ".join(why))[:420]
+                    limited = limited + 1 if is_rate_limited(" ".join(why)) else 0
+                    if limited >= 3:
+                        raise RuntimeError(RATE_MSG)
                 job["cur"] = 0
         job["status"] = "done"
     except Exception as e:
